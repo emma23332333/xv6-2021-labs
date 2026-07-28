@@ -103,6 +103,35 @@ e1000_transmit(struct mbuf *m)
   // a pointer so that it can be freed after sending.
   //
   
+  acquire(&e1000_lock);
+  
+  // 获取 TX 环当前的尾部索引
+  uint32 index = regs[E1000_TDT];
+  
+  // 检查描述符是否可用（E1000 是否已完成上一个包的发送）
+  if (!(tx_ring[index].status & E1000_TXD_STAT_DD)) {
+    release(&e1000_lock);
+    return -1;
+  }
+  
+  // 如果该描述符曾有旧 mbuf，释放它
+  if (tx_mbufs[index]) {
+    mbuffree(tx_mbufs[index]);
+  }
+  
+  // 填充描述符
+  tx_ring[index].addr = (uint64)m->head;
+  tx_ring[index].length = (uint16)m->len;
+  tx_ring[index].cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS; // 包结束 + 报告状态
+  tx_ring[index].status = 0;
+  
+  // 保存 mbuf 指针以便后续释放
+  tx_mbufs[index] = m;
+  
+  // 更新尾部索引，通知 E1000 有新包要发送
+  regs[E1000_TDT] = (index + 1) % TX_RING_SIZE;
+  
+  release(&e1000_lock);
   return 0;
 }
 
@@ -115,6 +144,39 @@ e1000_recv(void)
   // Check for packets that have arrived from the e1000
   // Create and deliver an mbuf for each packet (using net_rx()).
   //
+  
+  acquire(&e1000_lock);
+  
+  // 从当前 RDT 的下一个位置开始检查
+  uint32 index = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+  
+  while (rx_ring[index].status & E1000_RXD_STAT_DD) {
+    // 从环中取出收到的 mbuf
+    struct mbuf *m = rx_mbufs[index];
+    m->len = rx_ring[index].length;
+    
+    // 分配新的 mbuf 替换到环中
+    rx_mbufs[index] = mbufalloc(0);
+    if (!rx_mbufs[index])
+      panic("e1000");
+    
+    // 设置新 mbuf 的数据指针到描述符，清除状态位
+    rx_ring[index].addr = (uint64)rx_mbufs[index]->head;
+    rx_ring[index].status = 0;
+    
+    // 更新尾部索引，通知 E1000 该描述符已处理
+    regs[E1000_RDT] = index;
+    
+    // 移动到下一个描述符
+    index = (index + 1) % RX_RING_SIZE;
+    
+    // 先释放锁再交付包，避免 net_rx() 回调 e1000_transmit() 时的锁竞争
+    release(&e1000_lock);
+    net_rx(m);
+    acquire(&e1000_lock);
+  }
+  
+  release(&e1000_lock);
 }
 
 void
