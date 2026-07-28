@@ -70,6 +70,7 @@ sys_sleep(void)
     sleep(&ticks, &tickslock);
   }
   release(&tickslock);
+  backtrace();
   return 0;
 }
 
@@ -85,6 +86,32 @@ sys_kill(void)
 
 // return how many clock tick interrupts have occurred
 // since start.
+uint64
+sys_sigalarm(void)
+{
+  int ticks;
+  uint64 handler;
+  if(argint(0, &ticks) < 0)
+    return -1;
+  if(argaddr(1, &handler) < 0)
+    return -1;
+  struct proc *p = myproc();
+  p->alarm_interval = ticks;
+  p->alarm_handler = (void (*)())handler;
+  p->alarm_ticks = ticks;
+  return 0;
+}
+
+uint64
+sys_sigreturn(void)
+{
+  struct proc *p = myproc();
+  // Restore saved trapframe
+  *p->trapframe = p->alarm_trapframe;
+  p->alarm_handler_running = 0;
+  return p->trapframe->a0;
+}
+
 uint64
 sys_uptime(void)
 {

@@ -26,6 +26,8 @@ int uptime(void);
 
 // ulib.c
 int stat(const char*, struct stat*);
+int sigalarm(int ticks, void (*handler)());
+int sigreturn(void);
 char* strcpy(char*, const char*);
 void *memmove(void*, const void*, int);
 char* strchr(const char*, char c);
