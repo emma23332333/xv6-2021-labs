@@ -65,6 +65,13 @@ usertrap(void)
     intr_on();
 
     syscall();
+  } else if(r_scause() == 15){
+    // store page fault：可能是对 COW 页的写操作
+    uint64 va = PGROUNDDOWN(r_stval());
+    if(va == 0 || cowalloc(p->pagetable, va) == 0){
+      // 无效地址或分配失败，杀死进程
+      p->killed = 1;
+    }
   } else if((which_dev = devintr()) != 0){
     // ok
   } else {

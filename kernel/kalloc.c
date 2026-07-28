@@ -23,10 +23,16 @@ struct {
   struct run *freelist;
 } kmem;
 
+// 每个物理页的引用计数（通过 pa/PGSIZE 索引）
+#define REFCNT_SIZE (PHYSTOP / PGSIZE)
+int refcount[REFCNT_SIZE];
+struct spinlock refcnt_lock;
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&refcnt_lock, "refcnt");
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -50,6 +56,23 @@ kfree(void *pa)
 
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
+
+  // 减少引用计数；只有当减到0时才真正释放
+  // 如果引用计数已经是 0，说明是初始化阶段（freerange）直接释放
+  acquire(&refcnt_lock);
+  int idx = (uint64)pa / PGSIZE;
+  int should_free;
+  if(refcount[idx] == 0){
+    // 初始化阶段，直接释放
+    should_free = 1;
+  } else {
+    refcount[idx]--;
+    should_free = (refcount[idx] == 0);
+  }
+  release(&refcnt_lock);
+
+  if(!should_free)
+    return;
 
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
@@ -76,7 +99,35 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
+  if(r) {
     memset((char*)r, 5, PGSIZE); // fill with junk
+    // 设置引用计数为 1
+    acquire(&refcnt_lock);
+    refcount[(uint64)r / PGSIZE] = 1;
+    release(&refcnt_lock);
+  }
   return (void*)r;
+}
+
+// 增加物理页的引用计数
+void
+krefinc(void *pa)
+{
+  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+    panic("krefinc");
+
+  acquire(&refcnt_lock);
+  refcount[(uint64)pa / PGSIZE]++;
+  release(&refcnt_lock);
+}
+
+// 获取物理页的引用计数
+int
+kgetref(void *pa)
+{
+  int n;
+  acquire(&refcnt_lock);
+  n = refcount[(uint64)pa / PGSIZE];
+  release(&refcnt_lock);
+  return n;
 }

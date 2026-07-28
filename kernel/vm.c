@@ -291,6 +291,56 @@ uvmfree(pagetable_t pagetable, uint64 sz)
   freewalk(pagetable);
 }
 
+// 处理 COW 页面错误：分配新物理页、复制旧页内容、更新 PTE
+// 如果页面不是 COW 页，返回 0
+// 成功返回物理地址，失败（内存不足）返回 0 并设置 p->killed
+uint64
+cowalloc(pagetable_t pagetable, uint64 va)
+{
+  uint64 pa;
+  pte_t *pte;
+  uint flags;
+  char *mem;
+
+  if(va >= MAXVA)
+    return 0;
+
+  pte = walk(pagetable, va, 0);
+  if(pte == 0)
+    return 0;
+  if((*pte & PTE_V) == 0)
+    return 0;
+  if((*pte & PTE_U) == 0)
+    return 0;
+
+  pa = PTE2PA(*pte);
+
+  // 如果不是 COW 页，无需处理
+  if((*pte & PTE_COW) == 0)
+    return pa;
+
+  flags = PTE_FLAGS(*pte);
+
+  // 分配新物理页
+  if((mem = kalloc()) == 0){
+    // 内存不足，杀死进程
+    return 0;
+  }
+
+  // 复制旧页内容到新页
+  memmove(mem, (char*)pa, PGSIZE);
+
+  // 清除旧页的 PTE_W 和 PTE_COW，设置新页
+  // 注意：这里只修改当前进程页表的 PTE
+  flags = (flags | PTE_W) & ~PTE_COW;
+  *pte = PA2PTE(mem) | flags;
+
+  // 减少旧物理页的引用计数
+  kfree((void*)pa);
+
+  return (uint64)mem;
+}
+
 // Given a parent process's page table, copy
 // its memory into a child's page table.
 // Copies both the page table and the
@@ -303,7 +353,6 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
@@ -312,19 +361,24 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
       panic("uvmcopy: page not present");
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+
+    // COW: 不分配新页，而是共享父进程物理页
+    // 清除父子双方的 PTE_W，设置 PTE_COW
+    if(flags & PTE_W){
+      flags = (flags & ~PTE_W) | PTE_COW;
+      *pte = PA2PTE(pa) | flags;
     }
+
+    // 在子进程页表中映射相同的物理页
+    if(mappages(new, i, PGSIZE, (uint64)pa, flags) != 0){
+      uvmunmap(new, 0, i / PGSIZE, 1);
+      return -1;
+    }
+
+    // 增加物理页引用计数（子进程也引用该页）
+    krefinc((void*)pa);
   }
   return 0;
-
- err:
-  uvmunmap(new, 0, i / PGSIZE, 1);
-  return -1;
 }
 
 // mark a PTE invalid for user access.
@@ -353,6 +407,15 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0)
       return -1;
+
+    // 如果目标页是 COW 页，先分配新页并复制
+    if(cowalloc(pagetable, va0) == 0){
+      // cowalloc 在内存不足时返回 0，检查进程是否被标记为 killed
+      return -1;
+    }
+
+    // 重新获取物理地址（cowalloc 可能改变了映射）
+    pa0 = walkaddr(pagetable, va0);
     n = PGSIZE - (dstva - va0);
     if(n > len)
       n = len;
