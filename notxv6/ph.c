@@ -17,6 +17,8 @@ struct entry *table[NBUCKET];
 int keys[NKEYS];
 int nthread = 1;
 
+/* 每个桶一个锁，提高并行性 */
+pthread_mutex_t bucket_locks[NBUCKET];
 
 double
 now()
@@ -41,6 +43,9 @@ void put(int key, int value)
 {
   int i = key % NBUCKET;
 
+  /* 对当前桶加锁 */
+  pthread_mutex_lock(&bucket_locks[i]);
+
   // is the key already present?
   struct entry *e = 0;
   for (e = table[i]; e != 0; e = e->next) {
@@ -55,6 +60,7 @@ void put(int key, int value)
     insert(key, value, &table[i], table[i]);
   }
 
+  pthread_mutex_unlock(&bucket_locks[i]);
 }
 
 static struct entry*
@@ -62,11 +68,14 @@ get(int key)
 {
   int i = key % NBUCKET;
 
+  pthread_mutex_lock(&bucket_locks[i]);
 
   struct entry *e = 0;
   for (e = table[i]; e != 0; e = e->next) {
     if (e->key == key) break;
   }
+
+  pthread_mutex_unlock(&bucket_locks[i]);
 
   return e;
 }
@@ -116,6 +125,11 @@ main(int argc, char *argv[])
   assert(NKEYS % nthread == 0);
   for (int i = 0; i < NKEYS; i++) {
     keys[i] = random();
+  }
+
+  /* 初始化每个桶的锁 */
+  for (int i = 0; i < NBUCKET; i++) {
+    pthread_mutex_init(&bucket_locks[i], NULL);
   }
 
   //

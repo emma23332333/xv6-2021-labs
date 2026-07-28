@@ -1,0 +1,7 @@
+问题：为什么 2 个线程时会出现 keys missing，而 1 个线程时不会？请描述一个可能导致 key 丢失的事件序列。
+
+答：
+
+当两个线程同时向同一个 hash bucket 插入 key 时，可能发生以下竞态条件：
+线程 A 执行 put(key1)，计算出 bucket i，遍历链表发现 key1 不存在，准备执行 insert(key1, value, &table[i], table[i])。 但在此之前线程 B 也执行 put(key2)，同样 bucket i，遍历链表发现 key2 不存在，也准备执行 insert(key2, value, &table[i], table[i])。 线程 A 先执行 *p = eA（将新节点插入 bucket 头部），此时 table[i] 指向 key1 节点。 然后线程 B 执行 *p = eB（也将新节点插入 bucket 头部），此时 table[i] 被覆盖为 key2 节点，key1 节点丢失。
+1 个线程时不存在并发问题，所以所有 key 都能正确插入。

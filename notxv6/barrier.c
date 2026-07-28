@@ -10,8 +10,8 @@ static int round = 0;
 struct barrier {
   pthread_mutex_t barrier_mutex;
   pthread_cond_t barrier_cond;
-  int nthread;      // Number of threads that have reached this round of the barrier
-  int round;     // Barrier round
+  int nthread;      // 当前轮次已到达屏障的线程数
+  int round;        // 当前屏障轮次
 } bstate;
 
 static void
@@ -25,12 +25,21 @@ barrier_init(void)
 static void 
 barrier()
 {
-  // YOUR CODE HERE
-  //
-  // Block until all threads have called barrier() and
-  // then increment bstate.round.
-  //
-  
+  /* 加锁保护共享变量 bstate.nthread */
+  pthread_mutex_lock(&bstate.barrier_mutex);
+
+  bstate.nthread++;
+  if (bstate.nthread == nthread) {
+    /* 所有线程都已到达屏障，进入下一轮 */
+    bstate.round++;
+    bstate.nthread = 0;               /* 重置计数器，供下一轮使用 */
+    pthread_cond_broadcast(&bstate.barrier_cond);  /* 唤醒所有等待线程 */
+  } else {
+    /* 等待其他线程到达 */
+    pthread_cond_wait(&bstate.barrier_cond, &bstate.barrier_mutex);
+  }
+
+  pthread_mutex_unlock(&bstate.barrier_mutex);
 }
 
 static void *
