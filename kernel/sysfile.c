@@ -15,6 +15,7 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "memlayout.h"
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -482,5 +483,252 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+// 根据虚地址查找所属 VMA
+static struct vma*
+vma_find(struct proc *p, uint64 addr)
+{
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vma[i];
+    if(v->valid && addr >= v->addr && addr < v->addr + v->length)
+      return v;
+  }
+  return 0;
+}
+
+// 在 TRAPFRAME 之下向下寻找长度为 length 的空闲虚地址区间
+static uint64
+vma_find_addr(struct proc *p, uint64 length)
+{
+  uint64 va = PGROUNDDOWN(TRAPFRAME - length);
+
+  for(;;){
+    if(va < p->sz)
+      return 0;
+    int conflict = 0;
+    for(int i = 0; i < NVMA; i++){
+      struct vma *v = &p->vma[i];
+      if(!v->valid)
+        continue;
+      if(va + length > v->addr && va < v->addr + v->length){
+        conflict = 1;
+        va = PGROUNDDOWN(v->addr - length);
+        break;
+      }
+    }
+    if(!conflict)
+      return va;
+  }
+}
+
+// 将 prot 转为页表权限位
+static int
+prot2pte(int prot)
+{
+  int perm = PTE_U;
+  if(prot & PROT_READ)
+    perm |= PTE_R;
+  if(prot & PROT_WRITE)
+    perm |= PTE_W | PTE_R;
+  if(prot & PROT_EXEC)
+    perm |= PTE_X;
+  return perm;
+}
+
+// 解除 [addr, addr+length) 上已映射的物理页；MAP_SHARED 则写回文件
+static void
+vma_unmap_pages(struct proc *p, struct vma *v, uint64 addr, uint64 length)
+{
+  for(uint64 a = addr; a < addr + length; a += PGSIZE){
+    pte_t *pte = walk(p->pagetable, a, 0);
+    if(pte == 0 || (*pte & PTE_V) == 0)
+      continue;
+
+    uint64 pa = PTE2PA(*pte);
+
+    // MAP_SHARED 且可写：写回文件（可不检查 dirty 位）
+    if((v->flags & MAP_SHARED) && (v->prot & PROT_WRITE)){
+      uint64 off = v->offset + (a - v->addr);
+      begin_op();
+      ilock(v->f->ip);
+      writei(v->f->ip, 0, pa, off, PGSIZE);
+      iunlock(v->f->ip);
+      end_op();
+    }
+
+    kfree((void*)pa);
+    *pte = 0;
+  }
+}
+
+// 处理 mmap 区域缺页：分配物理页、读文件、建立映射。成功返回 0。
+int
+mmap_fault(uint64 va, int write)
+{
+  struct proc *p = myproc();
+
+  if(va >= MAXVA)
+    return -1;
+
+  va = PGROUNDDOWN(va);
+  struct vma *v = vma_find(p, va);
+  if(v == 0)
+    return -1;
+
+  // 写缺页但映射不可写
+  if(write && (v->prot & PROT_WRITE) == 0)
+    return -1;
+
+  // 已映射则无需再处理
+  pte_t *pte = walk(p->pagetable, va, 0);
+  if(pte && (*pte & PTE_V))
+    return 0;
+
+  char *mem = kalloc();
+  if(mem == 0)
+    return -1;
+  memset(mem, 0, PGSIZE);
+
+  uint64 off = v->offset + (va - v->addr);
+  ilock(v->f->ip);
+  // 读不满一页时其余保持为 0（文件末尾之后）
+  readi(v->f->ip, 0, (uint64)mem, off, PGSIZE);
+  iunlock(v->f->ip);
+
+  if(mappages(p->pagetable, va, PGSIZE, (uint64)mem, prot2pte(v->prot)) != 0){
+    kfree(mem);
+    return -1;
+  }
+  return 0;
+}
+
+// fork 时复制父进程 VMA，并增加文件引用计数（不共享物理页）
+void
+mmap_dup(struct proc *np)
+{
+  struct proc *p = myproc();
+  for(int i = 0; i < NVMA; i++){
+    if(p->vma[i].valid){
+      np->vma[i] = p->vma[i];
+      filedup(p->vma[i].f);
+    } else {
+      np->vma[i].valid = 0;
+    }
+  }
+}
+
+// exit 时按 munmap 语义清理全部 mmap 区域
+void
+mmap_clear(struct proc *p)
+{
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vma[i];
+    if(!v->valid)
+      continue;
+    vma_unmap_pages(p, v, v->addr, v->length);
+    fileclose(v->f);
+    v->valid = 0;
+  }
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  int length, prot, flags, fd;
+  int offset;
+  struct file *f;
+  struct proc *p = myproc();
+
+  if(argaddr(0, &addr) < 0 || argint(1, &length) < 0 ||
+     argint(2, &prot) < 0 || argint(3, &flags) < 0 ||
+     argfd(4, &fd, &f) < 0 || argint(5, &offset) < 0)
+    return -1;
+
+  // 本实验假定 addr==0、offset==0
+  if(addr != 0 || offset != 0 || length <= 0)
+    return -1;
+
+  if((flags & MAP_SHARED) == 0 && (flags & MAP_PRIVATE) == 0)
+    return -1;
+
+  // MAP_SHARED 写映射要求文件可写
+  if((prot & PROT_WRITE) && (flags & MAP_SHARED) && !f->writable)
+    return -1;
+
+  if(f->type != FD_INODE)
+    return -1;
+
+  length = PGROUNDUP(length);
+
+  // 找空闲 VMA 槽
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(!p->vma[i].valid){
+      v = &p->vma[i];
+      break;
+    }
+  }
+  if(v == 0)
+    return -1;
+
+  uint64 va = vma_find_addr(p, length);
+  if(va == 0)
+    return -1;
+
+  v->valid = 1;
+  v->addr = va;
+  v->length = length;
+  v->prot = prot;
+  v->flags = flags;
+  v->f = filedup(f);
+  v->offset = offset;
+
+  return va;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int length;
+  struct proc *p = myproc();
+
+  if(argaddr(0, &addr) < 0 || argint(1, &length) < 0)
+    return -1;
+
+  if(length <= 0 || (addr % PGSIZE) != 0)
+    return -1;
+
+  length = PGROUNDUP(length);
+
+  struct vma *v = vma_find(p, addr);
+  if(v == 0)
+    return -1;
+
+  // 假定只从头部、尾部或整段解除，不在中间挖洞
+  if(addr > v->addr && addr + length < v->addr + v->length)
+    return -1;
+  if(addr < v->addr || addr + length > v->addr + v->length)
+    return -1;
+
+  vma_unmap_pages(p, v, addr, length);
+
+  if(addr == v->addr && length == v->length){
+    // 整段解除
+    fileclose(v->f);
+    v->valid = 0;
+  } else if(addr == v->addr){
+    // 从头部解除
+    v->addr += length;
+    v->offset += length;
+    v->length -= length;
+  } else {
+    // 从尾部解除
+    v->length -= length;
+  }
+
   return 0;
 }

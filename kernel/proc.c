@@ -141,6 +141,10 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  // 清空 mmap 表
+  for(int i = 0; i < NVMA; i++)
+    p->vma[i].valid = 0;
+
   return p;
 }
 
@@ -295,6 +299,9 @@ fork(void)
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
+  // 复制 mmap 区域；子进程缺页时自行分配物理页
+  mmap_dup(np);
+
   // increment reference counts on open file descriptors.
   for(i = 0; i < NOFILE; i++)
     if(p->ofile[i])
@@ -343,6 +350,9 @@ exit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+  // 退出前按 munmap 语义清理全部 mmap（含 MAP_SHARED 写回）
+  mmap_clear(p);
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){
