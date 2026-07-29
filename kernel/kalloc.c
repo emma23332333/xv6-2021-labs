@@ -21,12 +21,14 @@ struct run {
 struct {
   struct spinlock lock;
   struct run *freelist;
-} kmem;
+} kmem[NCPU];
 
 void
 kinit()
 {
-  initlock(&kmem.lock, "kmem");
+  for (int i = 0; i < NCPU; i++) {
+    initlock(&kmem[i].lock, "kmem");
+  }
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -56,10 +58,13 @@ kfree(void *pa)
 
   r = (struct run*)pa;
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  push_off();
+  int id = cpuid();
+  acquire(&kmem[id].lock);
+  r->next = kmem[id].freelist;
+  kmem[id].freelist = r;
+  release(&kmem[id].lock);
+  pop_off();
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -70,13 +75,65 @@ kalloc(void)
 {
   struct run *r;
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
-  if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+  push_off();
+  int id = cpuid();
+  acquire(&kmem[id].lock);
+  r = kmem[id].freelist;
+  if(r) {
+    kmem[id].freelist = r->next;
+    release(&kmem[id].lock);
+    pop_off();
+  } else {
+    // 当前CPU空闲链表为空，从其他CPU窃取
+    release(&kmem[id].lock);
+    for (int i = 0; i < NCPU; i++) {
+      int steal_id = (id + 1 + i) % NCPU;
+      if (steal_id == id) continue;
+      acquire(&kmem[steal_id].lock);
+      struct run *steal = kmem[steal_id].freelist;
+      if (steal) {
+        // 窃取一半空闲页面：从 victim 取走前半部分
+        int count = 0;
+        struct run *p = steal;
+        while (p) {
+          count++;
+          p = p->next;
+        }
+        int half = count / 2;
+        if (half == 0) {
+          // 只有一个页面，直接取走第一个
+          kmem[steal_id].freelist = steal->next;
+        } else {
+          // 找到中点，分裂链表
+          struct run *prev = 0;
+          struct run *cur = steal;
+          for (int j = 0; j < half; j++) {
+            prev = cur;
+            cur = cur->next;
+          }
+          prev->next = 0;
+          kmem[steal_id].freelist = cur;
+        }
+        release(&kmem[steal_id].lock);
+        // 将窃取的一半移到当前CPU
+        acquire(&kmem[id].lock);
+        kmem[id].freelist = steal;
+        r = kmem[id].freelist;
+        if (r) {
+          kmem[id].freelist = r->next;
+        }
+        release(&kmem[id].lock);
+        pop_off();
+        if(r)
+          memset((char*)r, 5, PGSIZE);
+        return (void*)r;
+      }
+      release(&kmem[steal_id].lock);
+    }
+    pop_off();
+  }
 
   if(r)
-    memset((char*)r, 5, PGSIZE); // fill with junk
+    memset((char*)r, 5, PGSIZE);
   return (void*)r;
 }
