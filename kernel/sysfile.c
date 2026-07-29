@@ -286,11 +286,11 @@ create(char *path, short type, short major, short minor)
 uint64
 sys_open(void)
 {
-  char path[MAXPATH];
+  char path[MAXPATH], target[MAXPATH];
   int fd, omode;
   struct file *f;
   struct inode *ip;
-  int n;
+  int n, depth;
 
   if((n = argstr(0, path, MAXPATH)) < 0 || argint(1, &omode) < 0)
     return -1;
@@ -309,6 +309,31 @@ sys_open(void)
       return -1;
     }
     ilock(ip);
+    // 默认跟随符号链接；O_NOFOLLOW 则打开链接本身
+    if(!(omode & O_NOFOLLOW)){
+      for(depth = 0; ip->type == T_SYMLINK; depth++){
+        // 深度超限视为成环
+        if(depth >= 10){
+          iunlockput(ip);
+          end_op();
+          return -1;
+        }
+        // 从 inode 数据块读出目标路径
+        n = readi(ip, 0, (uint64)target, 0, MAXPATH - 1);
+        if(n <= 0){
+          iunlockput(ip);
+          end_op();
+          return -1;
+        }
+        target[n] = '\0';
+        iunlockput(ip);
+        if((ip = namei(target)) == 0){
+          end_op();
+          return -1;
+        }
+        ilock(ip);
+      }
+    }
     if(ip->type == T_DIR && omode != O_RDONLY){
       iunlockput(ip);
       end_op();
@@ -482,5 +507,35 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+// 创建符号链接 path，指向 target（target 可以不存在）
+uint64
+sys_symlink(void)
+{
+  char target[MAXPATH], path[MAXPATH];
+  struct inode *ip;
+  int n;
+
+  if(argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+  if((ip = create(path, T_SYMLINK, 0, 0)) == 0){
+    end_op();
+    return -1;
+  }
+
+  // 将目标路径写入符号链接的数据块
+  n = strlen(target);
+  if(writei(ip, 0, (uint64)target, 0, n) != n){
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+
+  iunlockput(ip);
+  end_op();
   return 0;
 }
