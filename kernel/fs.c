@@ -61,14 +61,19 @@ bzero(int dev, int bno)
 // Blocks.
 
 // Allocate a zeroed disk block.
+// Start searching near the last successful allocation so large
+// sequential allocates (e.g. bigfile) do not rescan the whole bitmap.
 static uint
 balloc(uint dev)
 {
   int b, bi, m;
   struct buf *bp;
+  static uint last = 0;
+  uint startblock;
 
+  startblock = last - (last % BPB);
   bp = 0;
-  for(b = 0; b < sb.size; b += BPB){
+  for(b = startblock; b < sb.size; b += BPB){
     bp = bread(dev, BBLOCK(b, sb));
     for(bi = 0; bi < BPB && b + bi < sb.size; bi++){
       m = 1 << (bi % 8);
@@ -77,6 +82,23 @@ balloc(uint dev)
         log_write(bp);
         brelse(bp);
         bzero(dev, b + bi);
+        last = b + bi + 1;
+        return b + bi;
+      }
+    }
+    brelse(bp);
+  }
+  // Wrap around: free blocks may exist before startblock after frees.
+  for(b = 0; b < startblock; b += BPB){
+    bp = bread(dev, BBLOCK(b, sb));
+    for(bi = 0; bi < BPB && b + bi < sb.size; bi++){
+      m = 1 << (bi % 8);
+      if((bp->data[bi/8] & m) == 0){
+        bp->data[bi/8] |= m;
+        log_write(bp);
+        brelse(bp);
+        bzero(dev, b + bi);
+        last = b + bi + 1;
         return b + bi;
       }
     }
